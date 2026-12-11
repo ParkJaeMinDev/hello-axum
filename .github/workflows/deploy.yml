@@ -1,0 +1,74 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # GitHub OIDC 토큰으로 AWS 역할을 받는다 (장기 액세스 키 없음)
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-2
+  AWS_ROLE_ARN: arn:aws:iam::587104704840:role/github-deploy-hello-axum
+  S3_BUCKET: hello-axum-deploy-587104704840
+  INSTANCE_ID: i-021d6c3f44ca4fa4d
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (musl target)
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      # musl 정적 바이너리라 Amazon Linux 2023의 glibc 버전과 상관없이 실행된다.
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload to S3
+        run: |
+          PREFIX="s3://$S3_BUCKET/hello-axum/$GITHUB_SHA"
+          aws s3 cp "target/$TARGET/release/hello-axum" "$PREFIX/hello-axum"
+          aws s3 cp deploy/hello-axum.service "$PREFIX/hello-axum.service"
+          aws s3 cp deploy/install.sh "$PREFIX/install.sh"
+          echo "PREFIX=$PREFIX" >> "$GITHUB_ENV"
+
+      - name: Install on EC2 via SSM
+        run: |
+          PARAMS=$(jq -n --arg p "$PREFIX" '{commands: [
+            "set -e",
+            "aws s3 cp \($p)/install.sh /tmp/hello-axum-install.sh",
+            "bash /tmp/hello-axum-install.sh \($p)"
+          ]}')
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "hello-axum $GITHUB_SHA" \
+            --parameters "$PARAMS" \
+            --query Command.CommandId --output text)
+          echo "SSM command: $CMD_ID"
+
+          aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query '{Status:Status,Out:StandardOutputContent,Err:StandardErrorContent}' --output json
+          STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query Status --output text)
+          test "$STATUS" = "Success"

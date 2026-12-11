@@ -1,0 +1,21 @@
+[Unit]
+Description=hello-axum web server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/hello-axum/hello-axum
+Environment=BIND_ADDR=127.0.0.1:3000
+Restart=always
+RestartSec=2
+# 전용 계정 없이 임시 사용자로 실행하고 파일 시스템 쓰기를 막는다.
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# t3.micro 메모리(~913MB) 보호
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target
